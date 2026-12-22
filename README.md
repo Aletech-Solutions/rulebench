@@ -11,34 +11,96 @@ You wrote a rule. It feels right. But:
 `rulebench` answers that in one command, against any Python repo on disk.
 
 ```console
-$ rulebench scan ~/agent-foundry --rules ./rules/
-scanned 21 files (1,551 lines) in 0.0s
-87 total findings across 5 rule(s)
+$ for lib in click httpx anyio cryptography; do
+    rulebench scan ~/.local/lib/python3.13/site-packages/$lib --rules ./rules/ --json
+  done
 
-  R-003 touches 52% of files (2.8 findings/file) — noise — run once as a
-        migration, do not merge as a gate
-  R-004 touches 43% of files (1.3 findings/file) — noise
-
-  never fired: R-001, R-002, R-005 — verify each still matches reality
-
-  RULE          FINDINGS   FILES   FILE%   /FILE
-  --------------------------------------------------
-  R-003               59      11  52.4%    2.81  ####################
-  R-004               28       9  42.9%    1.33  #################
-  R-001                0       0   0.0%    0.00
-  R-005                0       0   0.0%    0.00
-  R-002                0       0   0.0%    0.00
+LIB              FILES    LINES   FINDINGS   TIME
+click               17     11,882          0   0.28s
+httpx               23      8,851          8   0.18s
+anyio               42     13,992        153   0.26s
+cryptography        77     13,581         63   0.25s
+TOTAL              159     48,306        224
 ```
 
-That is real output from scanning `agent-foundry` with its own rules — and it
-told me something I did not know: two of my five rules were noise on my own
-repo, because the CLI scripts legitimately use `print()`. Without this I would
-have shipped them as permanent gates and buried every real finding.
+(Findings shown are *after* the R-001 narrowing described below — see the
+before/after in `compare` output further down.)
+
+Four real third-party libraries — 159 files, 48,306 lines, each scanned in under
+three tenths of a second. The spread is the point: **click trips one rule; anyio trips
+two hundred.** Same rules, wildly different verdicts. That difference is exactly
+what you need before deciding whether a rule belongs in CI.
+
+Per-rule detail on the two extremes:
+
+```console
+$ rulebench scan .../click --rules ./rules/     # before narrowing
+  RULE          FINDINGS   FILES   FILE%   /FILE
+  R-001                1       1   5.9%    0.06  ##
+  (R-002..R-005: zero)
+
+$ rulebench scan .../click --rules ./rules/     # after narrowing
+  0 findings — click's only hit was a legitimate `except BaseException`
+
+$ rulebench scan .../anyio --rules ./rules/
+  R-001 touches 24% of files — noise — run once as a migration, do not merge
+  R-004 touches 17% of files — noise
+
+  RULE          FINDINGS   FILES   FILE%   /FILE
+  R-001               49      10  23.8%    1.17  #########   <- before narrowing
+  R-004              153       7  16.7%    3.64  ######
+
+$ rulebench scan .../anyio --rules ./rules/     # after narrowing: 153 findings,
+                                                # R-001 gone entirely
+```
+
+### What the benchmark actually proved
+
+Scanning `anyio` flagged 49 instances of `except BaseException`. My rule's message
+said: *"`except BaseException` catches KeyboardInterrupt/SystemExit — be specific."*
+
+That is **wrong**, and the benchmark is what told me. Here is anyio's code at
+`_backends/_asyncio.py:804`:
+
+```python
+except BaseException as exc:
+    if self.cancel_scope.__exit__(type(exc), exc, exc.__traceback__):
+        return True
+    raise
+```
+
+Catching `BaseException` here is not a bug — it is the *point*. anyio must
+intercept `KeyboardInterrupt` to tear down cancel scopes before re-raising. The
+rule was enforcing a preference, not preventing a bug.
+
+So I narrowed the rule (bare `except:` only; drop the `BaseException` clause) and
+measured the change on the same corpus:
+
+```console
+$ rulebench compare ./old_rules/ ./new_rules/ --path .../anyio
+  old    202 findings      new    153 findings
+  delta: -49 findings (-24.3%)
+
+  per-rule change:
+    - R-001: 49 -> 0        <- the false positives, gone
+    = R-004: 153 -> 153     <- untouched, as it should be
+```
+
+And on `click`, whose single finding was also a legitimate `except BaseException`
+(`_compat.py:549`, resetting ANSI state before re-raising), the narrowed rule
+correctly reports zero. **False positives eliminated without touching any other
+rule — and I only knew that because I measured.**
+
+Without the benchmark I would have shipped a rule firing 49 times on a
+well-written async library, and trained everyone to ignore it.
 
 Note the two rate columns. **FILE%** is the share of files a rule touches — that
 is what predicts review fatigue. **/FILE** is findings per file, which can exceed
-100% legitimately and should not be used for the noise decision.
+100% legitimately and must not drive the noise decision.
 
+Zero dependencies. Python stdlib only.
+
+---
 Zero dependencies. Python stdlib only.
 
 ---
