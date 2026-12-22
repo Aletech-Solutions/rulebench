@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ast
+import asyncio
+import inspect
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -100,7 +102,14 @@ def scan(root: str | Path, rules: dict, *, limit_files: int | None = None) -> Sc
             result = results[rid]
             result.files_scanned += 1
             try:
-                for v in module.check(tree, rel):
+                check_func = module.check
+                # Support async check functions by running them in an event loop
+                if inspect.iscoroutinefunction(check_func):
+                    violations = asyncio.run(check_func(tree, rel))
+                else:
+                    violations = check_func(tree, rel)
+                
+                for v in violations:
                     result.findings.append(Finding(
                         rule_id=rid,
                         path=rel,
